@@ -1,0 +1,4 @@
+.iris_storage/
+bin/
+*.tmp
+*.exe
