@@ -156,7 +156,35 @@ func (s *Scanner) detect(header []byte) *FileMetadata {
 		return meta
 	}
 
-	// 8. Structured Data: JSON (starts with '{' or '[')
+	// 8. PDF Document: "%PDF-" (pre-compressed container)
+	if len(header) >= 5 && bytes.Equal(header[:5], []byte("%PDF-")) {
+		meta.MIMEType = "application/pdf"
+		meta.Format = "pdf"
+		meta.MediaType = MediaTypeStructured
+		meta.Attributes["pre_compressed"] = "true"
+		meta.Attributes["note"] = "PDF streams are internally pre-compressed"
+		return meta
+	}
+
+	// 9. ZIP Archive: 'P' 'K' 0x03 0x04
+	if len(header) >= 4 && bytes.Equal(header[:4], []byte{0x50, 0x4B, 0x03, 0x04}) {
+		meta.MIMEType = "application/zip"
+		meta.Format = "zip"
+		meta.MediaType = MediaTypeBinary
+		meta.Attributes["pre_compressed"] = "true"
+		return meta
+	}
+
+	// 10. GZIP Archive: 0x1F 0x8B
+	if len(header) >= 2 && header[0] == 0x1F && header[1] == 0x8B {
+		meta.MIMEType = "application/gzip"
+		meta.Format = "gzip"
+		meta.MediaType = MediaTypeBinary
+		meta.Attributes["pre_compressed"] = "true"
+		return meta
+	}
+
+	// 11. Structured Data: JSON (starts with '{' or '[')
 	trimmed := bytes.TrimSpace(header)
 	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
 		meta.MIMEType = "application/json"
@@ -234,3 +262,4 @@ func min(a, b int) int {
 	}
 	return b
 }
+

@@ -69,17 +69,30 @@ func (c *OpenZLCodec) Encode(ctx context.Context, r io.Reader, w io.Writer, opts
 
 			compressed := compBuf.Bytes()
 
-			// Block header: [uint32 compressedLen, uint32 rawLen]
-			if err := binary.Write(w, binary.BigEndian, uint32(len(compressed))); err != nil {
-				return err
-			}
-			if err := binary.Write(w, binary.BigEndian, uint32(n)); err != nil {
-				return err
-			}
-
-			// Write compressed data
-			if _, err := w.Write(compressed); err != nil {
-				return err
+			// Incompressibility protection: if compression expanded the block, store RAW
+			if len(compressed) >= n {
+				// compLen = 0 with rawLen > 0 signals an uncompressed RAW block
+				if err := binary.Write(w, binary.BigEndian, uint32(0)); err != nil {
+					return err
+				}
+				if err := binary.Write(w, binary.BigEndian, uint32(n)); err != nil {
+					return err
+				}
+				if _, err := w.Write(rawBuf[:n]); err != nil {
+					return err
+				}
+			} else {
+				// Block header: [uint32 compressedLen, uint32 rawLen]
+				if err := binary.Write(w, binary.BigEndian, uint32(len(compressed))); err != nil {
+					return err
+				}
+				if err := binary.Write(w, binary.BigEndian, uint32(n)); err != nil {
+					return err
+				}
+				// Write compressed data
+				if _, err := w.Write(compressed); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -141,6 +154,18 @@ func (c *OpenZLCodec) Decode(ctx context.Context, r io.Reader, w io.Writer) erro
 			break
 		}
 
+		// Handle uncompressed RAW block
+		if compLen == 0 && rawLen > 0 {
+			written, err := io.CopyN(w, r, int64(rawLen))
+			if err != nil {
+				return fmt.Errorf("failed reading uncompressed block: %w", err)
+			}
+			if uint32(written) != rawLen {
+				return fmt.Errorf("uncompressed read mismatch: expected %d, got %d", rawLen, written)
+			}
+			continue
+		}
+
 		compData := make([]byte, compLen)
 		if _, err := io.ReadFull(r, compData); err != nil {
 			return fmt.Errorf("failed reading block payload: %w", err)
@@ -160,3 +185,4 @@ func (c *OpenZLCodec) Decode(ctx context.Context, r io.Reader, w io.Writer) erro
 
 	return nil
 }
+
