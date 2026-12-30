@@ -1,0 +1,4 @@
+IRIS golden corpus text fixture line 1.
+IRIS golden corpus text fixture line 2.
+{"service":"iris","contract":"sha256-exact","status":"ok"}
+

@@ -1,0 +1,13 @@
+{
+  "version": "1.0",
+  "fixtures": [
+    {
+      "name": "sample_text.txt",
+      "format": "txt",
+      "sha256": "64870305219db2c8829a025fb4b6766f41a3081bbf2d4f5d998b5a674b74072b",
+      "size_bytes": 140,
+      "license": "project-owned",
+      "expected_behavior": "text-zstd-roundtrip-exact"
+    }
+  ]
+}

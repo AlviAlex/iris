@@ -1,16 +1,29 @@
-.PHONY: all build test clean run-server
+.PHONY: build build-web test test-unit test-integration test-harness verify clean run-server
 
-all: test build
+build: build-web
+	go build -o bin/iris-server.exe ./cmd/iris-server
 
-build:
-	go build -o bin/iris.exe ./cmd/iris
+build-web:
+	cd web && npm install && npm run build
 
 test:
 	go test -v ./...
 
+test-unit:
+	go test -v ./internal/...
+
+test-integration:
+	go test -v ./tests/integration/...
+
+test-harness:
+	go test -v ./tests/harness/...
+
+verify:
+	powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
+
 clean:
 	if exist bin rmdir /s /q bin
-	if exist .iris_storage rmdir /s /q .iris_storage
+	if exist data rmdir /s /q data
 
 run-server: build
-	./bin/iris.exe serve --port 8080
+	./bin/iris-server.exe

@@ -1,4 +1,10 @@
-.iris_storage/
+data/
 bin/
+web/node_modules/
+web/dist/
 *.tmp
 *.exe
+*.db
+*.db-wal
+*.db-shm
+bigfile.txt
