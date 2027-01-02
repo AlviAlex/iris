@@ -11,7 +11,7 @@ import (
 
 const (
 	defaultSampleWindowBytes int64 = 8 * 1024 // 8 KiB per region
-	maxSampleRegions         int   = 3        // start, middle, end (24 KiB max sample)
+	maxSampleRegions         int   = 5        // 5 distributed interior/edge windows (40 KiB max sample)
 )
 
 // SampleResult summarizes fast compressibility probing over bounded regions of an object.
@@ -42,10 +42,18 @@ func SampleObject(ctx context.Context, store storage.ObjectStore, physicalKey st
 		sampleBuf.Write(chunk)
 		regions = 1
 	} else {
-		offsets := []int64{
-			0,
-			(totalSize / 2) - (defaultSampleWindowBytes / 2),
-			totalSize - defaultSampleWindowBytes,
+		maxStart := totalSize - defaultSampleWindowBytes
+		pcts := []int64{5, 25, 50, 75, 92}
+		offsets := make([]int64, 0, len(pcts))
+		for _, p := range pcts {
+			off := (totalSize * p) / 100
+			if off > maxStart {
+				off = maxStart
+			}
+			if off < 0 {
+				off = 0
+			}
+			offsets = append(offsets, off)
 		}
 		for _, off := range offsets {
 			if off < 0 {

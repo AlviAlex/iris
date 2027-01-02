@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Icon } from './components/Icon'
 import {
+  BatchUploadItem,
   BenchmarkMetrics,
   ControllerDecision,
+  JournalEntry,
   ObjectDetail,
   ObjectSummary,
   OptimizationJob,
   OptimizationResult,
   ResourceSnapshot,
+  SystemGCStats,
 } from './types'
 
 type NavView = 'home' | 'files' | 'compressor' | 'analytics'
 type FolderFilter = 'all' | 'Optimized' | 'Original' | 'Processing' | 'Failed'
-type CompressorStage = 'initial' | 'selected' | 'processing' | 'completed' | 'no-savings' | 'error'
+type CompressorStage = 'initial' | 'selected' | 'processing' | 'completed' | 'no-savings' | 'error' | 'batch'
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -96,14 +99,24 @@ export default function App() {
   const [compErrorMsg, setCompErrorMsg] = useState('')
   const [compSummary, setCompSummary] = useState<ObjectSummary | null>(null)
   const [compJob, setCompJob] = useState<OptimizationJob | null>(null)
+  const [batchItems, setBatchItems] = useState<BatchUploadItem[]>([])
+  const [batchRunning, setBatchRunning] = useState(false)
+
+  // Live Operation Journal, GC & dictionary controls (Analytics)
+  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([])
+  const [gcStats, setGcStats] = useState<SystemGCStats | null>(null)
+  const [sysNotice, setSysNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
+  const [gcRunning, setGcRunning] = useState(false)
+  const [dictTraining, setDictTraining] = useState(false)
 
   const refreshAll = useCallback(async () => {
     try {
-      const [objResp, jobsResp, resResp, benchResp] = await Promise.all([
+      const [objResp, jobsResp, resResp, benchResp, jResp] = await Promise.all([
         fetch('/api/v1/objects'),
         fetch('/api/v1/jobs?limit=100'),
         fetch('/api/v1/system/resources'),
         fetch('/api/v1/metrics/benchmark'),
+        fetch('/api/v1/system/journal?limit=25'),
       ])
       if (objResp.ok) {
         const d = await objResp.json()
@@ -118,6 +131,11 @@ export default function App() {
       }
       if (benchResp.ok) {
         setMetrics((await benchResp.json()) as BenchmarkMetrics)
+      }
+      if (jResp.ok) {
+        const jd = await jResp.json()
+        setJournalEntries(jd.entries ?? [])
+        setGcStats(jd.gc ?? null)
       }
     } catch (err) {
       console.error('Failed refreshing IRIS state:', err)
@@ -326,6 +344,114 @@ export default function App() {
       return
     }
     setCompStage('selected')
+  }
+
+  async function handleSelectFiles(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return
+    if (fileList.length === 1) {
+      handleSelectFile(fileList[0])
+      return
+    }
+    const files = Array.from(fileList)
+    const initial: BatchUploadItem[] = files.map((f) => ({
+      name: f.name,
+      size: f.size,
+      status: f.size === 0 ? 'error' : 'queued',
+      message: f.size === 0 ? 'Empty 0-byte file skipped' : 'Waiting in queue',
+    }))
+    setBatchItems(initial)
+    setBatchRunning(true)
+    setCompStage('batch')
+
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i]
+      if (f.size === 0) continue
+      setBatchItems((prev) =>
+        prev.map((it, idx) => (idx === i ? { ...it, status: 'uploading', message: 'Streaming & verifying SHA-256...' } : it)),
+      )
+      try {
+        const form = new FormData()
+        form.append('level', levelInput)
+        form.append('mode', 'sync')
+        form.append('file', f)
+        const resp = await fetch('/api/v1/objects', { method: 'POST', body: form })
+        const body = await resp.json()
+        if (!resp.ok) {
+          throw new Error(body.error || `HTTP ${resp.status}`)
+        }
+        const summary = body as ObjectSummary
+        const rep = summary.active_representation
+        const compressed = Boolean(rep && rep.engine !== 'identity' && rep.stored_size < rep.original_size)
+        setBatchItems((prev) =>
+          prev.map((it, idx) =>
+            idx === i
+              ? {
+                  ...it,
+                  status: compressed ? 'compressed' : 'identity',
+                  engine: rep?.engine ?? 'identity',
+                  codec: rep?.codec ?? 'none',
+                  storedSize: rep?.stored_size ?? f.size,
+                  message: compressed
+                    ? `Saved ${formatBytes(f.size - (rep?.stored_size ?? f.size))}`
+                    : 'Retained exact identity',
+                }
+              : it,
+          ),
+        )
+      } catch (err) {
+        setBatchItems((prev) =>
+          prev.map((it, idx) =>
+            idx === i
+              ? { ...it, status: 'error', message: err instanceof Error ? err.message : 'Upload failed' }
+              : it,
+          ),
+        )
+      }
+    }
+    setBatchRunning(false)
+    await refreshAll()
+  }
+
+  async function handleRunSafeGC() {
+    setGcRunning(true)
+    setSysNotice(null)
+    try {
+      const r = await fetch('/api/v1/system/gc', { method: 'POST' })
+      const body = await r.json()
+      if (!r.ok) {
+        throw new Error(body.error || `GC failed (HTTP ${r.status})`)
+      }
+      setSysNotice({
+        type: 'success',
+        text: `Safe GC complete: retired ${body.retired_count ?? 0} superseded entries and deleted ${body.deleted_count ?? 0} unleased blobs.`,
+      })
+      await refreshAll()
+    } catch (err) {
+      setSysNotice({ type: 'error', text: err instanceof Error ? err.message : 'GC failed' })
+    } finally {
+      setGcRunning(false)
+    }
+  }
+
+  async function handleTrainJsonDict() {
+    setDictTraining(true)
+    setSysNotice(null)
+    try {
+      const r = await fetch('/api/v1/dictionaries/train?format=json&min_samples=3', { method: 'POST' })
+      const body = await r.json()
+      if (!r.ok) {
+        throw new Error(body.error || `Dictionary training failed (HTTP ${r.status})`)
+      }
+      setSysNotice({
+        type: 'success',
+        text: `Trained & registered immutable Zstd dictionary ${body.id} (${body.format}, ${formatBytes(body.size_bytes)}).`,
+      })
+      await refreshAll()
+    } catch (err) {
+      setSysNotice({ type: 'error', text: err instanceof Error ? err.message : 'Dictionary training failed' })
+    } finally {
+      setDictTraining(false)
+    }
   }
 
   async function handleStartCompress() {
@@ -1172,29 +1298,30 @@ export default function App() {
                     onDrop={(e) => {
                       e.preventDefault()
                       setDragging(false)
-                      if (e.dataTransfer.files?.[0]) {
-                        handleSelectFile(e.dataTransfer.files[0])
+                      if (e.dataTransfer.files?.length) {
+                        void handleSelectFiles(e.dataTransfer.files)
                       }
                     }}
                   >
                     <div className="dropzone-icon-box">
                       <Icon name="cloud_upload" size={22} />
                     </div>
-                    <div style={{ maxWidth: '460px' }}>
+                    <div style={{ maxWidth: '500px' }}>
                       <h2 style={{ margin: '0 0 4px', fontSize: '16px', fontWeight: 600 }}>
-                        Drag and drop a file, or browse
+                        Drag and drop file(s), or browse
                       </h2>
                       <p className="stat-sub" style={{ margin: 0 }}>
-                        Supports Text (JSON, CSV, LOG, XML, TXT), Uncompressed TIFF, Video (MP4/AVI/Y4M), and Generic Binary (TAR/SQLite). Already-compressed media automatically retains identity safely.
+                        Supports single or batch uploads across Text (JSON, CSV, LOG, XML, TXT), Images (JPEG JBRD, TIFF, PNG), PDFs (scanned JPEG or uncompressed), Store ZIPs, Video (MP4/AVI/Y4M), and Generic Binary (TAR/SQLite).
                       </p>
                     </div>
                     <label className="btn btn-primary" style={{ cursor: 'pointer' }}>
                       <Icon name="folder_open" size={16} />
-                      <span>Select file</span>
+                      <span>Select file(s)</span>
                       <input
                         type="file"
+                        multiple
                         style={{ display: 'none' }}
-                        onChange={(e) => handleSelectFile(e.target.files?.[0] ?? null)}
+                        onChange={(e) => void handleSelectFiles(e.target.files)}
                       />
                     </label>
                   </div>
@@ -1386,6 +1513,76 @@ export default function App() {
                   </div>
                 </div>
               )}
+
+              {/* BATCH QUEUE STATE */}
+              {compStage === 'batch' && (
+                <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
+                    <div>
+                      <h2 className="card-title" style={{ margin: 0 }}>
+                        Batch upload ({batchItems.length} files)
+                      </h2>
+                      <p className="stat-sub" style={{ margin: '2px 0 0' }}>
+                        {batchRunning ? 'Streaming original bytes, verifying SHA-256, and optimizing sequentially...' : 'Batch completed cleanly.'}
+                      </p>
+                    </div>
+                    <div className="btn-group">
+                      <button type="button" className="btn" onClick={() => setView('files')}>
+                        View in Files
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={batchRunning}
+                        onClick={() => {
+                          setBatchItems([])
+                          setCompStage('initial')
+                        }}
+                      >
+                        Upload more
+                      </button>
+                    </div>
+                  </div>
+                  <div className="table-wrap">
+                    <table className="fluent-table">
+                      <thead>
+                        <tr>
+                          <th>Filename</th>
+                          <th>Status</th>
+                          <th>Engine / Codec</th>
+                          <th className="text-right">Original</th>
+                          <th className="text-right">Stored</th>
+                          <th>Outcome</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {batchItems.map((it, i) => (
+                          <tr key={`${it.name}-${i}`}>
+                            <td style={{ fontWeight: 500 }}>{it.name}</td>
+                            <td>
+                              {it.status === 'compressed' ? (
+                                <span className="tag-pill tag-success">Optimized</span>
+                              ) : it.status === 'identity' ? (
+                                <span className="tag-pill tag-warn">Identity</span>
+                              ) : it.status === 'error' ? (
+                                <span className="tag-pill tag-error">Error</span>
+                              ) : (
+                                <span className="tag-pill tag-blue">{it.status}</span>
+                              )}
+                            </td>
+                            <td className="mono">{it.engine ? `${it.engine}/${it.codec}` : '—'}</td>
+                            <td className="text-right mono tabular-nums">{formatBytes(it.size)}</td>
+                            <td className="text-right mono tabular-nums">
+                              {it.storedSize !== undefined ? formatBytes(it.storedSize) : '—'}
+                            </td>
+                            <td style={{ fontSize: '12px' }}>{it.message}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1520,6 +1717,65 @@ export default function App() {
                   </div>
                 </section>
               )}
+
+              <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
+                  <div>
+                    <h2 className="card-title" style={{ margin: 0 }}>Lifecycle maintenance &amp; durable journal</h2>
+                    <p className="stat-sub" style={{ margin: '2px 0 0' }}>
+                      Pending GC keys: {gcStats?.pending_deletions ?? 0} · Active read leases: {gcStats?.active_read_leases ?? 0}
+                    </p>
+                  </div>
+                  <div className="btn-group">
+                    <button type="button" className="btn" disabled={dictTraining} onClick={() => void handleTrainJsonDict()}>
+                      <Icon name="bolt" size={16} />
+                      <span>{dictTraining ? 'Training Dict...' : 'Train JSON Zstd Dict'}</span>
+                    </button>
+                    <button type="button" className="btn btn-primary" disabled={gcRunning} onClick={() => void handleRunSafeGC()}>
+                      <Icon name="delete" size={16} />
+                      <span>{gcRunning ? 'Running GC...' : 'Run Safe GC Now'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {sysNotice && (
+                  <div className={`alert-banner ${sysNotice.type === 'success' ? 'alert-success' : 'alert-error'}`}>
+                    <Icon name={sysNotice.type === 'success' ? 'check_circle' : 'error'} size={18} />
+                    <span>{sysNotice.text}</span>
+                  </div>
+                )}
+
+                {journalEntries.length > 0 && (
+                  <div className="table-wrap">
+                    <table className="fluent-table">
+                      <thead>
+                        <tr>
+                          <th>Seq</th>
+                          <th>Operation</th>
+                          <th>Object ID</th>
+                          <th>Physical Key</th>
+                          <th className="text-right">Committed</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {journalEntries.slice(0, 15).map((je) => (
+                          <tr key={je.op_id}>
+                            <td className="mono tabular-nums">#{je.seq}</td>
+                            <td>
+                              <span className="tag-pill">{je.op_type}</span>
+                            </td>
+                            <td className="mono">{je.logical_object_id ? je.logical_object_id.slice(0, 8) : '—'}</td>
+                            <td className="mono" style={{ fontSize: '11px' }}>{je.physical_object_key || '—'}</td>
+                            <td className="text-right" style={{ fontSize: '12px' }}>
+                              {new Date(je.committed_at).toLocaleString()}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
             </div>
           )}
         </main>

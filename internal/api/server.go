@@ -56,6 +56,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/formats", s.handleFormats)
 	s.mux.HandleFunc("/api/v1/metrics/benchmark", s.handleBenchmarkMetrics)
 	s.mux.HandleFunc("/api/v1/system/resources", s.handleResources)
+	s.mux.HandleFunc("/api/v1/system/journal", s.handleSystemJournal)
+	s.mux.HandleFunc("/api/v1/system/gc", s.handleSystemGC)
+	s.mux.HandleFunc("/api/v1/dictionaries/train", s.handleDictionaryTrain)
 	s.mux.HandleFunc("/api/v1/jobs", s.handleJobsCollection)
 	s.mux.HandleFunc("/api/v1/jobs/", s.handleJobItem)
 	s.mux.HandleFunc("/api/v1/objects", s.handleObjectsCollection)
@@ -97,6 +100,76 @@ func (s *Server) handleResources(w http.ResponseWriter, r *http.Request) {
 	}
 	snap := s.gw.ResourceSnapshot(r.Context())
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleSystemJournal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	entries, err := s.gw.ListJournal(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	gcStats, err := s.gw.GCStats(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": entries,
+		"gc":      gcStats,
+	})
+}
+
+func (s *Server) handleSystemGC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	retireIdentity := r.URL.Query().Get("retire_identity") == "true"
+	retired, deleted, err := s.gw.RunMaintenanceSweep(r.Context(), 0, !retireIdentity)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	gcStats, _ := s.gw.GCStats(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"retired_count": retired,
+		"deleted_keys":  deleted,
+		"deleted_count": len(deleted),
+		"gc":            gcStats,
+	})
+}
+
+func (s *Server) handleDictionaryTrain(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	format := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "json"
+	}
+	minSamples := 3
+	if raw := r.URL.Query().Get("min_samples"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			minSamples = n
+		}
+	}
+	rec, err := s.gw.TrainDictionaryForFormat(r.Context(), format, minSamples, 256<<10)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, rec)
 }
 
 func (s *Server) handleBenchmarkMetrics(w http.ResponseWriter, r *http.Request) {

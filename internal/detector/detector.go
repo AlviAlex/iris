@@ -216,7 +216,14 @@ func (r *Registry) DetectBytes(header []byte, filenameHint, mimeHint string) Det
 		case ".pptx":
 			return build("pptx", "signature", OutcomeUnsupported, "OOXML presentation retained as identity pending codec gate")
 		default:
-			return build("zip", "signature", OutcomeUnsupported, "ZIP archive currently unsupported for transformation")
+			if len(header) >= 30 {
+				flags := binary.LittleEndian.Uint16(header[6:8])
+				method := binary.LittleEndian.Uint16(header[8:10])
+				if (flags&0x1) == 0 && method == 0 {
+					return build("zip", "signature", OutcomeSupportedCandidate, "ZIP archive with Store entry routed for byte-exact partition")
+				}
+			}
+			return build("zip", "signature", OutcomeUnsupported, "ZIP archive already deflated or encrypted; retained as identity")
 		}
 	case len(header) >= 2 && header[0] == 0x1F && header[1] == 0x8B:
 		return build("gzip", "signature", OutcomeUnsupported, "gzip stream already compressed")
@@ -316,6 +323,11 @@ func (r *Registry) OutcomeForFormat(formatID string, cat Category) (AnalysisOutc
 	case CategoryDocument:
 		if formatID == "pdf" {
 			return OutcomeSupportedCandidate, "PDF document routed to shared generic binary capability"
+		}
+		return OutcomeUnsupported, fmt.Sprintf("format %q (%s) unsupported for transformation", formatID, cat)
+	case CategoryArchive:
+		if formatID == "zip" {
+			return OutcomeSupportedCandidate, "ZIP archive routed to shared generic binary capability"
 		}
 		return OutcomeUnsupported, fmt.Sprintf("format %q (%s) unsupported for transformation", formatID, cat)
 	case CategoryUnknown:
@@ -448,4 +460,3 @@ func looksLikeLog(trimmed []byte) bool {
 	hasDate := len(line) >= 10 && line[4] == '-' && line[7] == '-'
 	return hasLevel && hasDate
 }
-

@@ -299,10 +299,13 @@ func chooseAdaptiveLevel(
 		return "default", "large file balanced throughput"
 	}
 
-	// Non-text compressible binaries use fast or default to avoid diminishing CPU returns.
+	// Non-text compressible binaries/images/documents scale up from default to better when low load allows.
 	if !isText {
-		if sample.EstimatedSavingsPct >= 50.0 && origSize <= 4<<20 && res.MemoryPressure == PressureLow {
-			return "default", "highly compressible binary"
+		if sample.EstimatedSavingsPct >= 20.0 && origSize <= 16<<20 && res.MemoryPressure == PressureLow {
+			return "better", "compressible non-text payload under low load"
+		}
+		if sample.EstimatedSavingsPct >= 5.0 && res.MemoryPressure == PressureLow {
+			return "default", "moderately compressible non-text payload"
 		}
 		return "fast", "binary fast-pass policy"
 	}
@@ -348,7 +351,7 @@ func computePriority(origSize, estSaved int64, isText bool, res ResourceSnapshot
 func filterSpecializedCandidates(plan []contract.CandidateSpec) []contract.CandidateSpec {
 	var out []contract.CandidateSpec
 	for _, sp := range plan {
-		if sp.Codec == "jxl-jbrd" || sp.Codec == "pdf-partition" {
+		if sp.Codec == "jxl-jbrd" || sp.Codec == "pdf-partition" || sp.Codec == "zip-partition" {
 			out = append(out, sp)
 		}
 	}

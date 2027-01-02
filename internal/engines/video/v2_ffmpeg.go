@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 )
 
@@ -22,14 +24,46 @@ type FFmpegToolPaths struct {
 	FFprobe string
 }
 
-// ProbeFFmpegTools discovers ffmpeg and ffprobe on PATH without fabricating availability.
+// ProbeFFmpegTools discovers ffmpeg and ffprobe via explicit env overrides, PATH, or Windows WinGet paths.
 func ProbeFFmpegTools() FFmpegToolPaths {
+	if ff := strings.TrimSpace(os.Getenv("IRIS_FFMPEG_PATH")); ff != "" {
+		if fp := strings.TrimSpace(os.Getenv("IRIS_FFPROBE_PATH")); fp != "" {
+			if fileExists(ff) && fileExists(fp) {
+				return FFmpegToolPaths{FFmpeg: ff, FFprobe: fp}
+			}
+		}
+	}
+
 	ff, err1 := exec.LookPath("ffmpeg")
 	fp, err2 := exec.LookPath("ffprobe")
-	if err1 != nil || err2 != nil {
-		return FFmpegToolPaths{}
+	if err1 == nil && err2 == nil {
+		return FFmpegToolPaths{FFmpeg: ff, FFprobe: fp}
 	}
-	return FFmpegToolPaths{FFmpeg: ff, FFprobe: fp}
+
+	if runtime.GOOS == "windows" {
+		if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+			linksFF := filepath.Join(localApp, "Microsoft", "WinGet", "Links", "ffmpeg.exe")
+			linksFP := filepath.Join(localApp, "Microsoft", "WinGet", "Links", "ffprobe.exe")
+			if fileExists(linksFF) && fileExists(linksFP) {
+				return FFmpegToolPaths{FFmpeg: linksFF, FFprobe: linksFP}
+			}
+			pattern := filepath.Join(localApp, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "*", "bin", "ffmpeg.exe")
+			matches, _ := filepath.Glob(pattern)
+			for _, ffPath := range matches {
+				fpPath := filepath.Join(filepath.Dir(ffPath), "ffprobe.exe")
+				if fileExists(ffPath) && fileExists(fpPath) {
+					return FFmpegToolPaths{FFmpeg: ffPath, FFprobe: fpPath}
+				}
+			}
+		}
+	}
+
+	return FFmpegToolPaths{}
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
 }
 
 // Available reports whether both ffmpeg and ffprobe executables exist on host.

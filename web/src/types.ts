@@ -130,3 +130,30 @@ export interface BenchmarkMetrics {
   retired_representations: number
   format_breakdown?: FormatMetric[]
 }
+
+export interface JournalEntry {
+  seq: number
+  op_id: string
+  op_type: string
+  logical_object_id: string
+  representation_id?: string
+  generation: number
+  physical_object_key?: string
+  details_json?: string
+  committed_at: string
+}
+
+export interface SystemGCStats {
+  pending_deletions: number
+  active_read_leases: number
+}
+
+export interface BatchUploadItem {
+  name: string
+  size: number
+  status: 'queued' | 'uploading' | 'compressed' | 'identity' | 'error'
+  engine?: string
+  codec?: string
+  storedSize?: number
+  message?: string
+}

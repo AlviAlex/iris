@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -16,6 +18,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -76,6 +80,11 @@ func main() {
 	})
 	if cfg.ManifestHMACKey != "" {
 		gw.SetManifestHMACKey([]byte(cfg.ManifestHMACKey))
+	} else if key, ksrc, kerr := loadOrInitLocalHMACKey(cfg.SQLitePath); kerr == nil && len(key) > 0 {
+		gw.SetManifestHMACKey(key)
+		log.Printf("[IRIS] manifest HMAC key loaded from %s", ksrc)
+	} else if kerr != nil {
+		log.Printf("[IRIS WARN] using ephemeral manifest HMAC key (%v); manifests signed in this session cannot verify across restarts", kerr)
 	}
 
 	if *backupCatalogPath != "" {
@@ -115,6 +124,8 @@ func main() {
 	gw.StartScheduler(ctx)
 	defer gw.StopScheduler()
 
+	go runBackgroundMaintenance(ctx, gw, 60*time.Second)
+
 	srv := api.NewServer(gw, cfg.MaxUploadBytes, cfg.WebDistDir)
 
 	httpSrv := &http.Server{
@@ -149,5 +160,44 @@ func buildObjectStore(ctx context.Context, cfg config.Config) (storage.ObjectSto
 		return storage.NewLocalStore(cfg.LocalStoreDir)
 	default:
 		return nil, fmt.Errorf("unsupported storage backend %q (expected 'minio' or 'local')", cfg.StorageBackend)
+	}
+}
+
+func loadOrInitLocalHMACKey(sqlitePath string) ([]byte, string, error) {
+	if sqlitePath == "" || sqlitePath == ":memory:" {
+		return nil, "", fmt.Errorf("in-memory catalog has no persistent directory")
+	}
+	keyPath := filepath.Join(filepath.Dir(sqlitePath), "manifest.key")
+	if b, err := os.ReadFile(keyPath); err == nil {
+		trimmed := strings.TrimSpace(string(b))
+		if trimmed != "" {
+			return []byte(trimmed), keyPath, nil
+		}
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, "", err
+	}
+	hexKey := hex.EncodeToString(raw)
+	if err := os.WriteFile(keyPath, []byte(hexKey+"\n"), 0o600); err != nil {
+		return nil, "", err
+	}
+	return []byte(hexKey), keyPath, nil
+}
+
+func runBackgroundMaintenance(ctx context.Context, gw *gateway.Gateway, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sweepCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			if retired, deleted, err := gw.RunMaintenanceSweep(sweepCtx, 24*time.Hour, true); err == nil && (retired > 0 || len(deleted) > 0) {
+				log.Printf("[IRIS GC] maintenance sweep: retired=%d deleted_keys=%d", retired, len(deleted))
+			}
+			cancel()
+		}
 	}
 }

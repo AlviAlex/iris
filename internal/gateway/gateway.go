@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"iris/internal/catalog"
+	brotlicodec "iris/internal/compression/brotli"
 	"iris/internal/compression/generic"
 	gzipcodec "iris/internal/compression/gzip"
 	"iris/internal/compression/registry"
@@ -99,6 +100,7 @@ func New(store storage.ObjectStore, cat *catalog.Store) *Gateway {
 func NewWithSchedulerConfig(store storage.ObjectStore, cat *catalog.Store, schedCfg scheduler.Config) *Gateway {
 	codecs := registry.New()
 	_ = codecs.Register(zstdcodec.New())
+	_ = codecs.Register(brotlicodec.New())
 	_ = codecs.Register(gzipcodec.New())
 
 	disp := dispatcher.New(
@@ -291,6 +293,62 @@ func (g *Gateway) Upload(ctx context.Context, in UploadInput) (manifest.ObjectSu
 
 	now := time.Now().UTC()
 	params := map[string]string{"mode": "identity"}
+	chosenEngine := "identity"
+	chosenCodec := "none"
+	chosenCodecVersion := "1"
+	chosenStoredSize := putInfo.Size
+	chosenStoredSHA := originalSHA
+	chosenPhysicalKey := physicalKey
+	chosenPipeline := []manifest.PipelineStage{
+		{
+			StageID:              "S1",
+			Engine:               "identity",
+			TransformationID:     "identity",
+			CodecID:              "none",
+			CodecVersion:         "1",
+			EncoderSettings:      params,
+			InputFormat:          det.Format,
+			OutputFormat:         det.Format,
+			InputSize:            originalSize,
+			OutputSize:           putInfo.Size,
+			DecoderRequirements:  "none",
+			VersionCompatibility: "1.0",
+		},
+	}
+	deduplicatedOptimized := false
+
+	// Content-addressed physical deduplication: reuse existing verified blob/representation matching exact SHA-256 + length.
+	if reuse, rerr := g.catalog.FindReusableRepresentationByOriginalSHA(ctx, originalSHA, originalSize); rerr == nil && reuse != nil && reuse.PhysicalObjectKey != "" && reuse.PhysicalObjectKey != physicalKey {
+		if _, verr := g.integrity.VerifyStoredObject(ctx, g.store, reuse.PhysicalObjectKey, reuse.StoredSize, reuse.StoredSHA256); verr == nil {
+			canReuse := true
+			if reuse.Engine != "identity" && reuse.ManifestKey != "" {
+				if prevMan, merr := g.VerifyStoredManifest(ctx, reuse.ManifestKey); merr == nil && len(prevMan.Pipeline) > 0 {
+					chosenPipeline = prevMan.Pipeline
+					chosenEngine = reuse.Engine
+					chosenCodec = reuse.Codec
+					chosenCodecVersion = reuse.CodecVersion
+					chosenStoredSize = reuse.StoredSize
+					chosenStoredSHA = reuse.StoredSHA256
+					deduplicatedOptimized = true
+					params = make(map[string]string, len(reuse.EncoderParameters)+2)
+					for k, v := range reuse.EncoderParameters {
+						params[k] = v
+					}
+					params["deduplicated"] = "true"
+					params["deduplicated_from_rep"] = reuse.ID
+				} else {
+					canReuse = false
+				}
+			} else {
+				params["deduplicated"] = "true"
+				params["deduplicated_from_rep"] = reuse.ID
+			}
+			if canReuse {
+				chosenPhysicalKey = reuse.PhysicalObjectKey
+				_ = g.store.Delete(context.Background(), physicalKey)
+			}
+		}
+	}
 
 	m := manifest.Manifest{
 		SchemaVersion:       "2.0",
@@ -299,47 +357,38 @@ func (g *Gateway) Upload(ctx context.Context, in UploadInput) (manifest.ObjectSu
 		LogicalKey:          logicalKey,
 		OriginalFilename:    filename,
 		ContentType:         contentType,
-		Engine:              "identity",
-		Codec:               "none",
-		CodecVersion:        "1",
+		Engine:              chosenEngine,
+		Codec:               chosenCodec,
+		CodecVersion:        chosenCodecVersion,
 		EncoderParameters:   params,
 		OriginalSize:        originalSize,
-		StoredSize:          putInfo.Size,
+		StoredSize:          chosenStoredSize,
 		OriginalSHA256:      originalSHA,
-		StoredSHA256:        originalSHA,
+		StoredSHA256:        chosenStoredSHA,
 		ReconstructedSHA256: originalSHA,
-		PhysicalObjectKey:   physicalKey,
-		Pipeline: []manifest.PipelineStage{
-			{
-				StageID:              "S1",
-				Engine:               "identity",
-				TransformationID:     "identity",
-				CodecID:              "none",
-				CodecVersion:         "1",
-				EncoderSettings:      params,
-				InputFormat:          det.Format,
-				OutputFormat:         det.Format,
-				InputSize:            originalSize,
-				OutputSize:           putInfo.Size,
-				DecoderRequirements:  "none",
-				VersionCompatibility: "1.0",
-			},
-		},
-		CreatedAt: now,
+		PhysicalObjectKey:   chosenPhysicalKey,
+		Pipeline:            chosenPipeline,
+		CreatedAt:           now,
 	}
 	if err := manifest.SignManifest(&m, g.hmacKey); err != nil {
-		_ = g.store.Delete(context.Background(), physicalKey)
+		if chosenPhysicalKey == physicalKey {
+			_ = g.store.Delete(context.Background(), physicalKey)
+		}
 		return manifest.ObjectSummary{}, fmt.Errorf("sign identity manifest: %w", err)
 	}
 
 	manifestBytes, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		_ = g.store.Delete(context.Background(), physicalKey)
+		if chosenPhysicalKey == physicalKey {
+			_ = g.store.Delete(context.Background(), physicalKey)
+		}
 		return manifest.ObjectSummary{}, fmt.Errorf("marshal manifest: %w", err)
 	}
 
 	if _, err := g.store.PutStream(ctx, manifestKey, bytes.NewReader(manifestBytes), int64(len(manifestBytes)), "application/json"); err != nil {
-		_ = g.store.Delete(context.Background(), physicalKey)
+		if chosenPhysicalKey == physicalKey {
+			_ = g.store.Delete(context.Background(), physicalKey)
+		}
 		return manifest.ObjectSummary{}, fmt.Errorf("store manifest: %w", err)
 	}
 
@@ -359,17 +408,17 @@ func (g *Gateway) Upload(ctx context.Context, in UploadInput) (manifest.ObjectSu
 	rep := manifest.Representation{
 		ID:                  repID,
 		LogicalObjectID:     objectID,
-		Engine:              "identity",
-		Codec:               "none",
-		CodecVersion:        "1",
+		Engine:              chosenEngine,
+		Codec:               chosenCodec,
+		CodecVersion:        chosenCodecVersion,
 		EncoderParameters:   params,
 		OriginalSize:        originalSize,
-		StoredSize:          putInfo.Size,
+		StoredSize:          chosenStoredSize,
 		OriginalSHA256:      originalSHA,
-		StoredSHA256:        originalSHA,
+		StoredSHA256:        chosenStoredSHA,
 		ReconstructedSHA256: originalSHA,
 		State:               manifest.StateActive,
-		PhysicalObjectKey:   physicalKey,
+		PhysicalObjectKey:   chosenPhysicalKey,
 		ManifestKey:         manifestKey,
 		CreatedAt:           now,
 	}
@@ -402,6 +451,10 @@ func (g *Gateway) Upload(ctx context.Context, in UploadInput) (manifest.ObjectSu
 	summary := manifest.ObjectSummary{
 		LogicalObject:        obj,
 		ActiveRepresentation: &rep,
+	}
+
+	if deduplicatedOptimized {
+		return summary, nil
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(in.OptimizeMode))
@@ -492,6 +545,10 @@ func (g *Gateway) ExecuteOptimizationJob(ctx context.Context, job manifest.Optim
 		_ = g.store.Delete(context.Background(), candRep.PhysicalObjectKey)
 		_ = g.store.Delete(context.Background(), candManifestKey)
 		return decisionJSON, "", err
+	}
+
+	if detail.LogicalObject.DetectedCategory == string(detector.CategoryText) {
+		_, _ = g.MaybeAutoTrainDictionary(ctx, detail.LogicalObject.DetectedFormat)
 	}
 
 	return decisionJSON, "", nil
@@ -1112,6 +1169,27 @@ func (g *Gateway) CollectGarbage(ctx context.Context) ([]string, error) {
 	return g.recovery.CollectGarbage(ctx)
 }
 
+// RunMaintenanceSweep retires eligible superseded representations past gracePeriod and collects expired physical keys.
+func (g *Gateway) RunMaintenanceSweep(ctx context.Context, gracePeriod time.Duration, keepIdentity bool) (int, []string, error) {
+	objects, err := g.catalog.ListObjects(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	retiredCount := 0
+	for _, item := range objects {
+		if n, rerr := g.recovery.RetireSuperseded(ctx, item.LogicalObject.ID, keepIdentity, gracePeriod); rerr == nil {
+			retiredCount += n
+		}
+	}
+	deleted, err := g.recovery.CollectGarbage(ctx)
+	return retiredCount, deleted, err
+}
+
+// GCStats returns pending deletion and active read-lease counts for system monitoring.
+func (g *Gateway) GCStats(ctx context.Context) (catalog.SystemGCStats, error) {
+	return g.catalog.GCStats(ctx)
+}
+
 // Reconcile runs crash reconciliation across catalog, operation journal, and object store.
 func (g *Gateway) Reconcile(ctx context.Context, opts recovery.ReconcileOptions) (recovery.ReconciliationReport, error) {
 	return g.recovery.Reconcile(ctx, opts)
@@ -1123,6 +1201,9 @@ func (g *Gateway) ListJournal(ctx context.Context, limit int) ([]catalog.Journal
 }
 
 func (g *Gateway) safeDeletePhysicalKey(ctx context.Context, key, repID, objectID string) bool {
+	if hasRef, err := g.catalog.HasLiveRepresentationForPhysicalKey(ctx, key); err == nil && hasRef {
+		return false
+	}
 	leased, err := g.catalog.HasActiveReadLeaseForKey(ctx, key)
 	if err == nil && leased {
 		_ = g.catalog.EnqueuePendingDeletion(ctx, key, repID, objectID, time.Now().UTC())

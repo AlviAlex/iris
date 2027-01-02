@@ -834,3 +834,44 @@ func scanObjectSummary(rs rowScanner) (manifest.ObjectSummary, error) {
 		ActiveRepresentation: &rep,
 	}, nil
 }
+
+// FindReusableRepresentationByOriginalSHA returns an existing verified non-failed representation matching
+// origSHA and origSize (preferring an active non-identity representation, or verified identity), if any exists.
+func (s *Store) FindReusableRepresentationByOriginalSHA(ctx context.Context, origSHA string, origSize int64) (*manifest.Representation, error) {
+	if origSHA == "" || origSize <= 0 {
+		return nil, nil
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT
+			id, logical_object_id, engine, codec, codec_version, encoder_params_json,
+			original_size, stored_size, original_sha256, stored_sha256, reconstructed_sha256,
+			state, physical_object_key, manifest_key, created_at
+		FROM representations
+		WHERE original_sha256 = ?
+		  AND original_size = ?
+		  AND state IN ('active', 'superseded')
+		ORDER BY CASE WHEN state = 'active' AND engine != 'identity' THEN 0 WHEN state = 'active' THEN 1 ELSE 2 END,
+		         stored_size ASC
+		LIMIT 1`,
+		origSHA, origSize,
+	)
+	var rep manifest.Representation
+	var paramsJSON, stateStr, repCreated string
+	err := row.Scan(
+		&rep.ID, &rep.LogicalObjectID, &rep.Engine, &rep.Codec, &rep.CodecVersion, &paramsJSON,
+		&rep.OriginalSize, &rep.StoredSize, &rep.OriginalSHA256, &rep.StoredSHA256, &rep.ReconstructedSHA256,
+		&stateStr, &rep.PhysicalObjectKey, &rep.ManifestKey, &repCreated,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rep.State = manifest.RepresentationState(stateStr)
+	if paramsJSON != "" && paramsJSON != "null" {
+		_ = json.Unmarshal([]byte(paramsJSON), &rep.EncoderParameters)
+	}
+	rep.CreatedAt, _ = time.Parse(time.RFC3339Nano, repCreated)
+	return &rep, nil
+}

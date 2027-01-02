@@ -68,6 +68,28 @@ func TestM10MeasuredVideoV2Corpus(t *testing.T) {
 			lvl, len(y4mBytes), comp.Len(), float64(comp.Len())/float64(len(y4mBytes)), encDur.Round(time.Microsecond), decDur.Round(time.Microsecond))
 	}
 
+	if eng.FFmpegAvailable() {
+		for _, codec := range []string{videngine.CodecV2RawFFV1, videngine.CodecV2RawX265} {
+			var comp, dec bytes.Buffer
+			t0 := time.Now()
+			if _, err := eng.CompressRawWithLayout(ctx, codec, y4mBytes, layout, "", &comp); err != nil {
+				t.Fatalf("V2 compress (%s): %v", codec, err)
+			}
+			encDur := time.Since(t0)
+
+			t1 := time.Now()
+			if err := eng.Decompress(ctx, codec, bytes.NewReader(comp.Bytes()), &dec, contract.DecodeLimits{MaxDecompressedBytes: int64(len(y4mBytes))}); err != nil {
+				t.Fatalf("V2 decompress (%s): %v", codec, err)
+			}
+			decDur := time.Since(t1)
+			if sha256.Sum256(dec.Bytes()) != origSHA || !bytes.Equal(dec.Bytes(), y4mBytes) {
+				t.Fatalf("SHA/byte mismatch V2 %s", codec)
+			}
+			t.Logf("MR | fixture=y4m_64x64_60f | variant=%s | orig=%d | stored=%d | ratio=%.4f | enc=%s | dec=%s | sha256=EXACT",
+				codec, len(y4mBytes), comp.Len(), float64(comp.Len())/float64(len(y4mBytes)), encDur.Round(time.Microsecond), decDur.Round(time.Microsecond))
+		}
+	}
+
 	for _, c := range []registry.Codec{zstdImpl, gzipImpl} {
 		var comp, dec bytes.Buffer
 		t0 := time.Now()

@@ -85,6 +85,10 @@ func (d *Dispatcher) Route(det detector.DetectionResult) DispatchDecision {
 		if det.Format == "pdf" && d.generic != nil && d.generic.Supports(det) {
 			return DispatchDecision{Path: PathGeneric, Engine: d.generic, Reason: "routed PDF document to Shared Generic Binary Capability"}
 		}
+	case detector.CategoryArchive:
+		if det.Format == "zip" && d.generic != nil && d.generic.Supports(det) {
+			return DispatchDecision{Path: PathGeneric, Engine: d.generic, Reason: "routed Store ZIP archive to Shared Generic Binary Capability"}
+		}
 	}
 
 	return DispatchDecision{

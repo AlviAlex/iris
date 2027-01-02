@@ -36,12 +36,15 @@ func (g *Capability) Name() string {
 	return CapabilityName
 }
 
-// Supports returns true only for eligible binary or PDF document objects that do not belong to Text, Image, or Video engines.
+// Supports returns true only for eligible binary, PDF document, or Store-ZIP objects outside Text/Image/Video.
 func (g *Capability) Supports(det detector.DetectionResult) bool {
 	if det.Outcome != "" && det.Outcome != detector.OutcomeSupportedCandidate {
 		return false
 	}
 	if det.Category == detector.CategoryDocument && det.Format == "pdf" {
+		return true
+	}
+	if det.Category == detector.CategoryArchive && det.Format == "zip" {
 		return true
 	}
 	return det.Category == detector.CategoryBinary && !det.PreCompressed
@@ -66,6 +69,15 @@ func (g *Capability) Candidates(_ context.Context, det detector.DetectionResult,
 			Description: "reversible PDF stream partition (JBRD on DCTDecode JPEG streams + zstd)",
 		})
 	}
+	if det.Format == "zip" {
+		cands = append(cands, contract.CandidateSpec{
+			Engine:      CapabilityName,
+			Codec:       CodecZIPPartition,
+			Level:       lvl,
+			Priority:    80,
+			Description: "reversible ZIP Store-entry partition (zstd on uncompressed entries)",
+		})
+	}
 	cands = append(cands,
 		contract.CandidateSpec{
 			Engine:      CapabilityName,
@@ -75,6 +87,15 @@ func (g *Capability) Candidates(_ context.Context, det detector.DetectionResult,
 			Description: fmt.Sprintf("shared generic binary zstd (%s)", det.Format),
 		},
 	)
+	if _, err := g.codecs.Get("brotli"); err == nil {
+		cands = append(cands, contract.CandidateSpec{
+			Engine:      CapabilityName,
+			Codec:       "brotli",
+			Level:       lvl,
+			Priority:    40,
+			Description: fmt.Sprintf("shared generic binary brotli comparison (%s)", det.Format),
+		})
+	}
 	if _, err := g.codecs.Get("gzip"); err == nil {
 		cands = append(cands, contract.CandidateSpec{
 			Engine:      CapabilityName,
@@ -95,6 +116,9 @@ func (g *Capability) Compress(ctx context.Context, spec contract.CandidateSpec, 
 	}
 	if codecName == CodecPDFPartition {
 		return CompressPDFPartition(ctx, g.codecs, g.jbrd, r, w, spec.Level)
+	}
+	if codecName == CodecZIPPartition {
+		return CompressZIPPartition(ctx, g.codecs, r, w, spec.Level)
 	}
 	c, err := g.codecs.Get(codecName)
 	if err != nil {
@@ -119,6 +143,9 @@ func (g *Capability) Compress(ctx context.Context, spec contract.CandidateSpec, 
 func (g *Capability) Decompress(ctx context.Context, codecName string, r io.Reader, w io.Writer, limits contract.DecodeLimits) error {
 	if codecName == CodecPDFPartition {
 		return DecompressPDFPartition(ctx, g.codecs, g.jbrd, r, w, limits)
+	}
+	if codecName == CodecZIPPartition {
+		return DecompressZIPPartition(ctx, g.codecs, r, w, limits)
 	}
 	c, err := g.codecs.Get(codecName)
 	if err != nil {

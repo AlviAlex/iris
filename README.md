@@ -32,7 +32,11 @@ IRIS sits between client applications and S3-compatible object storage (MinIO or
    - On startup, IRIS probes `IRIS_CJXL_PATH`/`IRIS_DJXL_PATH`, system `PATH`, and the Windows WinGet `libjxl.libjxl` install directory automatically. Without `cjxl`/`djxl`, JPEGs retain `identity` safely.
 
 ### Optional (Video V2 FFmpeg & Cloud Object Storage)
-4. **`ffmpeg` and `ffprobe`** — optional; enables Video V2 lossless `FFV1` / `x265` raw-video comparisons alongside built-in `v2-raw-zstd`.
+4. **`ffmpeg` and `ffprobe`** — optional; enables Video V2 lossless `FFV1` / `x265` raw-video comparisons alongside built-in `v2-raw-zstd`:
+   ```powershell
+   winget install --id Gyan.FFmpeg -e
+   ```
+   IRIS auto-discovers `IRIS_FFMPEG_PATH`/`IRIS_FFPROBE_PATH`, system `PATH`, and WinGet install paths automatically.
 5. **Docker & Docker Compose** — optional; needed only if running IRIS against live **MinIO (S3)** via [deployments/docker-compose.yml](deployments/docker-compose.yml). Default mode runs locally on `./data/objects` with zero external services.
 
 ---
@@ -41,12 +45,12 @@ IRIS sits between client applications and S3-compatible object storage (MinIO or
 
 | Category | Engine / Path | Behavior |
 |---|---|---|
-| **Text** (`TXT`, `JSON`, `CSV`, `XML`, `LOG`) | Text Engine | Byte-exact Zstandard (adaptive levels + optional dictionary provenance) and Gzip baseline without altering whitespace, CRLF, or key order. |
+| **Text** (`TXT`, `JSON`, `CSV`, `XML`, `LOG`) | Text Engine | Byte-exact Zstandard (adaptive levels + auto-trained immutable dictionary provenance) and Gzip baseline without altering whitespace, CRLF, or key order. |
 | **Images** (`JPEG`, `TIFF`, `PNG`, `WebP`, `GIF`, `AVIF`) | Image Engine | `JPEG` uses `jxl-jbrd` (`cjxl --lossless_jpeg=1` / `djxl --reconstruct_jpeg`) preserving EXIF/ICC; `TIFF` & compressible images use lossless `zstd`/`gzip` wrappers (`3.0%` sample floor); tightly packed photos stay `identity`. |
 | **Video** (`MP4`, `MOV`, `AVI`, `MKV`, `Y4M`) | Video Engine | **V1**: bounded MP4/AVI container byte-range partitioning (`v1-partition`, `mdat`/`movi` preserved opaque). **V2**: `Y4M` & trusted raw layouts (`v2-raw-zstd`, plus `FFV1`/`x265` when `ffmpeg` is installed). Standard H.264/HEVC payloads are never lossily transcoded. |
-| **PDF Documents** (`PDF`) | Generic Binary Capability | Scanned PDFs with `/DCTDecode` JPEGs use `pdf-partition` (`jxl-jbrd` + `zstd`); uncompressed/text-rich PDFs use whole-file `zstd`/`gzip` (`2.0%` floor); `/Encrypt` PDFs & already-packed `FlateDecode`-only PDFs safely stay `identity`. |
-| **Binaries** (`SQLite`, `ELF`, `EXE`, `TAR`, raw binary) | Generic Binary Capability | Lossless `zstd` / `gzip` when sample pre-screening justifies it. |
-| **Pre-compressed Archives / Audio / OOXML** (`ZIP`, `7Z`, `RAR`, `GZIP`, `MP3`, `FLAC`, `DOCX`, `XLSX`, `PPTX`) | Identity | Safely retained as original `identity`. |
+| **PDF Documents & Store ZIPs** (`PDF`, uncompressed-entry `ZIP`) | Generic Binary Capability | Scanned PDFs with `/DCTDecode` JPEGs use `pdf-partition` (`jxl-jbrd` + `zstd`); Store-entry ZIPs use `zip-partition` (`zstd` on uncompressed entries); text/report PDFs race `zstd`/`brotli`/`gzip`; `/Encrypt` PDFs & compressed archives stay `identity`. |
+| **Binaries** (`SQLite`, `ELF`, `EXE`, `TAR`, raw binary) | Generic Binary Capability | Lossless `zstd` / `brotli` / `gzip` when 5-region sample pre-screening justifies it; identical uploads (`OriginalSHA256` + size) reuse verified physical blobs via content-addressed deduplication. |
+| **Already-Compressed Archives / Audio / OOXML** (`7Z`, `RAR`, `GZIP`, `MP3`, `FLAC`, `DOCX`, `XLSX`, `PPTX`) | Identity | Safely retained as original `identity`. |
 
 ---
 
@@ -55,31 +59,32 @@ IRIS sits between client applications and S3-compatible object storage (MinIO or
 ```text
 IRIS/
 ├── AGENTS.md                       # Engineering harness & architectural guardrails
-├── cmd/iris-server/                # HTTP API + static UI + maintenance CLI flags
+├── cmd/iris-server/                # HTTP API, persistent local HMAC key, background GC loop & CLI flags
 ├── internal/
-│   ├── api/                        # REST gateway, Range rejection (416 on compressed), static UI
-│   ├── catalog/                    # SQLite WAL catalog, CAS activation, journal, leases, backups
+│   ├── api/                        # REST API (`/objects`, `/jobs`, `/system/{journal,gc}`, `/dictionaries/train`, UI)
+│   ├── catalog/                    # SQLite WAL catalog, CAS activation, journal, leases, dedup lookups, backups
 │   ├── compression/
 │   │   ├── registry/               # Interchangeable Codec contract & Limits
-│   │   ├── generic/                # Shared Generic Binary Capability + IRISPDF1 pdf-partition
+│   │   ├── brotli/                 # Pure-Go Brotli lossless codec with bounded decode limits
+│   │   ├── generic/                # Shared Generic Binary Capability + pdf-partition + zip-partition
 │   │   ├── gzip/                   # Gzip baseline codec
-│   │   └── zstd/                   # klauspost/compress Zstd codec with bounded decoder limits
+│   │   └── zstd/                   # klauspost/compress Zstd codec & dictionary builder
 │   ├── config/                     # Environment & CLI flag configuration
-│   ├── controller/                 # Sample estimator, adaptive levels, economic & outcome policy
+│   ├── controller/                 # 5-region sample estimator, adaptive levels, economics & outcome policy
 │   ├── detector/                   # Bounded magic-byte Format Analyzer (4 explicit outcomes)
 │   ├── dispatcher/                 # Strict routing to Text, Image, Video, Generic, or Identity
 │   ├── engines/
 │   │   ├── contract/               # Engine interface & ErrUnsupportedVariant
 │   │   ├── text/                   # Text Engine (profiles & dictionary validation)
 │   │   ├── image/                  # Image Engine (JPEG marker scanner, JBRD wrapper, lossless wrappers)
-│   │   └── video/                  # Video Engine (V1 MP4/AVI splice maps & V2 raw video layouts)
-│   ├── gateway/                    # Original-first ingest, candidate trials, verified retrieval & export
+│   │   └── video/                  # Video Engine (V1 MP4/AVI splice maps & V2 raw video / FFmpeg adapters)
+│   ├── gateway/                    # Original-first ingest, dedup, auto dict trainer, verified retrieval & export
 │   ├── integrity/                  # Authoritative Shared Integrity Service (SHA-256 & byte-count)
-│   ├── manifest/                   # Ordered multi-stage PipelineStage & optional HMAC-SHA256
-│   ├── recovery/                   # Crash reconciliation, safe GC, & lossless export bundle verification
+│   ├── manifest/                   # Ordered multi-stage PipelineStage & HMAC-SHA256 signing
+│   ├── recovery/                   # Crash reconciliation, safe refcounted GC, & lossless export verification
 │   ├── scheduler/                  # Memory/concurrency-bounded job queue, leases, fencing tokens
 │   └── storage/                    # Isolated ObjectStore (LocalStore & MinIO S3 adapter)
-├── web/                            # React 19 + TypeScript + Vite Fluent 2 UI (Home, Files, Compressor, Analytics)
+├── web/                            # React 19 + TypeScript + Vite Fluent 2 UI (Home, Files, Batch Compressor, Analytics + Journal)
 ├── deployments/                    # Multi-stage Dockerfile & docker-compose.yml (MinIO + iris-server)
 ├── scripts/verify.ps1              # Full Go vet, unit/harness/integration/fuzz/bench + UI build gate
 ├── tests/                          # harness/, integration/, benchmarks/, fuzz/, fixtures/
@@ -135,8 +140,9 @@ docker compose -f deployments/docker-compose.yml up --build
 | `IRIS_LOCAL_STORE_DIR` | `./data/objects` | Local physical object directory (`-local-dir`) |
 | `IRIS_SQLITE_PATH` | `./data/iris.db` | SQLite catalog DB path (`-sqlite`) |
 | `IRIS_WEB_DIST_DIR` | `./web/dist` | Built frontend directory (`-web-dir`) |
-| `IRIS_MANIFEST_HMAC_KEY` | `""` | Optional HMAC-SHA256 signing key for manifests (set in production) |
+| `IRIS_MANIFEST_HMAC_KEY` | `""` | Optional HMAC-SHA256 signing key (auto-persisted to `./data/manifest.key` in local mode when empty) |
 | `IRIS_CJXL_PATH` / `IRIS_DJXL_PATH` | auto-probed | Explicit paths to `cjxl` / `djxl` binaries |
+| `IRIS_FFMPEG_PATH` / `IRIS_FFPROBE_PATH` | auto-probed | Explicit paths to `ffmpeg` / `ffprobe` binaries |
 
 ### Maintenance Commands (Run & Exit)
 ```powershell

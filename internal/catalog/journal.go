@@ -230,6 +230,11 @@ func (s *Store) ListEligiblePendingDeletions(ctx context.Context) ([]PendingDele
 		  AND NOT EXISTS (
 			SELECT 1 FROM read_leases r
 			WHERE r.physical_object_key = p.physical_key AND r.expires_at > ?
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM representations rep
+			WHERE (rep.physical_object_key = p.physical_key OR rep.manifest_key = p.physical_key)
+			  AND rep.state IN ('pending', 'verifying', 'active', 'superseded')
 		  )`,
 		nowStr, nowStr,
 	)
@@ -356,5 +361,36 @@ func (s *Store) HasRepresentationForPhysicalKey(ctx context.Context, physicalKey
 	var count int
 	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM representations WHERE physical_object_key = ? OR manifest_key = ?", physicalKey, physicalKey).Scan(&count)
 	return count > 0, err
+}
+
+// HasLiveRepresentationForPhysicalKey returns true if any non-retired representation still needs physicalKey.
+func (s *Store) HasLiveRepresentationForPhysicalKey(ctx context.Context, physicalKey string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM representations
+		WHERE (physical_object_key = ? OR manifest_key = ?)
+		  AND state IN ('pending', 'verifying', 'active', 'superseded')`,
+		physicalKey, physicalKey,
+	).Scan(&count)
+	return count > 0, err
+}
+
+// SystemGCStats summarizes pending physical deletions and live read leases.
+type SystemGCStats struct {
+	PendingDeletions int64 `json:"pending_deletions"`
+	ActiveReadLeases int64 `json:"active_read_leases"`
+}
+
+// GCStats returns current counts of queued physical deletions and unexpired read leases.
+func (s *Store) GCStats(ctx context.Context) (SystemGCStats, error) {
+	var st SystemGCStats
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pending_deletions").Scan(&st.PendingDeletions); err != nil {
+		return st, err
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM read_leases WHERE expires_at > ?", nowStr).Scan(&st.ActiveReadLeases); err != nil {
+		return st, err
+	}
+	return st, nil
 }
 
